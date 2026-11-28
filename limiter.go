@@ -29,11 +29,20 @@ func NovoLimitador(porMinuto int) *Limitador {
 	}
 }
 
+// limiteBaldes é o número máximo de chaves guardadas; acima disso, baldes ociosos são descartados.
+const limiteBaldes = 10000
+
+// ocioso é o tempo sem requisições após o qual um balde pode ser descartado.
+const ocioso = 10 * time.Minute
+
 // Permitir consome um token da chave. Se não houver, devolve quanto falta esperar.
 func (l *Limitador) Permitir(chave string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	agora := l.agora()
+	if len(l.baldes) >= limiteBaldes {
+		l.descartarOciosos(agora)
+	}
 	b, ok := l.baldes[chave]
 	if !ok {
 		b = &balde{tokens: l.capacidade, ultimo: agora}
@@ -50,4 +59,14 @@ func (l *Limitador) Permitir(chave string) (bool, time.Duration) {
 	}
 	falta := (1 - b.tokens) / l.taxa
 	return false, time.Duration(falta * float64(time.Second))
+}
+
+// descartarOciosos remove baldes sem uso recente, para limitar o uso de memória
+// quando há muitos clientes (por exemplo, IPs diferentes).
+func (l *Limitador) descartarOciosos(agora time.Time) {
+	for chave, b := range l.baldes {
+		if agora.Sub(b.ultimo) > ocioso {
+			delete(l.baldes, chave)
+		}
+	}
 }

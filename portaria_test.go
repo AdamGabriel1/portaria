@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -86,5 +87,19 @@ func TestLimiteDeRequisicoes(t *testing.T) {
 	p.ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("após recarga deveria passar, veio %d", rec.Code)
+	}
+}
+
+func TestDescartaBaldesOciosos(t *testing.T) {
+	agora := time.Unix(0, 0)
+	l := NovoLimitador(60)
+	l.agora = func() time.Time { return agora }
+	for i := 0; i < limiteBaldes; i++ {
+		l.Permitir(fmt.Sprintf("ip-%d", i))
+	}
+	agora = agora.Add(11 * time.Minute)
+	l.Permitir("novo")
+	if len(l.baldes) > 1 {
+		t.Fatalf("baldes ociosos deveriam ser descartados, restaram %d", len(l.baldes))
 	}
 }
