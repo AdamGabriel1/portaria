@@ -1,0 +1,8 @@
+{
+  "limite_por_minuto": 60,
+  "chaves": ["troque-esta-chave"],
+  "rotas": [
+    {"prefixo": "/usuarios", "destino": "http://localhost:9001"},
+    {"prefixo": "/pedidos", "destino": "http://localhost:9002"}
+  ]
+}
