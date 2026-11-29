@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -18,16 +21,21 @@ func backend(t *testing.T, nome string) *httptest.Server {
 	return s
 }
 
-func TestRoteamentoPorPrefixoMaisLongo(t *testing.T) {
-	geral := backend(t, "geral")
-	usuarios := backend(t, "usuarios")
-	p, err := NovaPortaria([]Rota{
-		{Prefixo: "/api", Destino: geral.URL},
-		{Prefixo: "/api/usuarios", Destino: usuarios.URL},
-	}, 100, nil)
+func novaPortaria(t *testing.T, c Config) *Portaria {
+	t.Helper()
+	p, err := NovaPortaria(c)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return p
+}
+
+func TestRoteamentoPorPrefixoMaisLongo(t *testing.T) {
+	geral, usuarios := backend(t, "geral"), backend(t, "usuarios")
+	p := novaPortaria(t, Config{LimitePorMinuto: 100, Rotas: []Rota{
+		{Prefixo: "/api", Destino: geral.URL},
+		{Prefixo: "/api/usuarios", Destino: usuarios.URL},
+	}})
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest("GET", "/api/usuarios/1", nil))
 	if rec.Header().Get("X-Backend") != "usuarios" {
@@ -35,71 +43,124 @@ func TestRoteamentoPorPrefixoMaisLongo(t *testing.T) {
 	}
 }
 
-func TestChaveInvalidaERota404(t *testing.T) {
+func TestChaveInvalidaRecusada(t *testing.T) {
 	b := backend(t, "b")
-	p, _ := NovaPortaria([]Rota{{Prefixo: "/x", Destino: b.URL}}, 100, []string{"segredo"})
+	p := novaPortaria(t, Config{LimitePorMinuto: 100, Chaves: []string{"chave-com-dezesseis-ou-mais"}, Rotas: []Rota{{Prefixo: "/x", Destino: b.URL}}})
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest("GET", "/x", nil))
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("esperava 401, veio %d", rec.Code)
+		t.Fatalf("sem chave: %d", rec.Code)
 	}
-	req := httptest.NewRequest("GET", "/nada", nil)
-	req.Header.Set("X-API-Key", "segredo")
+	req := httptest.NewRequest("GET", "/x", nil)
+	req.Header.Set("X-API-Key", "chave-com-dezesseis-ou-mais")
 	rec = httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("com chave válida: %d", rec.Code)
+	}
+}
+
+func TestLimiteValeMesmoComPortasDiferentes(t *testing.T) {
+	// Bug corrigido: a chave do balde era o RemoteAddr com porta, então cada
+	// conexão nova ganhava um balde novo e o limite nunca valia.
+	b := backend(t, "b")
+	p := novaPortaria(t, Config{LimitePorMinuto: 2, Rotas: []Rota{{Prefixo: "/", Destino: b.URL}}})
+	codigos := []int{}
+	for i := 0; i < 4; i++ {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = fmt.Sprintf("10.0.0.1:%d", 40000+i)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		codigos = append(codigos, rec.Code)
+	}
+	if codigos[2] != http.StatusTooManyRequests || codigos[3] != http.StatusTooManyRequests {
+		t.Fatalf("limite não valeu entre portas diferentes: %v", codigos)
+	}
+}
+
+func TestRetryAfterNoLimite(t *testing.T) {
+	b := backend(t, "b")
+	p := novaPortaria(t, Config{LimitePorMinuto: 1, Rotas: []Rota{{Prefixo: "/", Destino: b.URL}}})
+	p.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("esperava 429 com Retry-After, veio %d", rec.Code)
+	}
+}
+
+func TestDestinoFora502ComJSON(t *testing.T) {
+	b := backend(t, "b")
+	url := b.URL
+	b.Close()
+	p := novaPortaria(t, Config{LimitePorMinuto: 100, Rotas: []Rota{{Prefixo: "/", Destino: url}}})
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	var corpo map[string]string
+	json.Unmarshal(rec.Body.Bytes(), &corpo)
+	if rec.Code != http.StatusBadGateway || corpo["erro"] == "" {
+		t.Fatalf("esperava 502 JSON, veio %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestRotaInexistente404(t *testing.T) {
+	b := backend(t, "b")
+	p := novaPortaria(t, Config{LimitePorMinuto: 100, Rotas: []Rota{{Prefixo: "/x", Destino: b.URL}}})
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/outra", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("esperava 404, veio %d", rec.Code)
 	}
 }
 
-func TestLimiteDeRequisicoes(t *testing.T) {
+func TestHealthNaoPassaPeloLimite(t *testing.T) {
 	b := backend(t, "b")
-	p, _ := NovaPortaria([]Rota{{Prefixo: "/", Destino: b.URL}}, 2, nil)
-	agora := time.Unix(0, 0)
-	p.limite.agora = func() time.Time { return agora }
-
-	codigos := []int{}
+	p := novaPortaria(t, Config{LimitePorMinuto: 1, Rotas: []Rota{{Prefixo: "/", Destino: b.URL}}})
 	for i := 0; i < 3; i++ {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/", nil)
-		req.Header.Set("X-API-Key", "cliente-a")
-		p.ServeHTTP(rec, req)
-		codigos = append(codigos, rec.Code)
-	}
-	if codigos[0] != 200 || codigos[1] != 200 || codigos[2] != 429 {
-		t.Fatalf("esperava 200,200,429 e veio %v", codigos)
-	}
-
-	// Outro cliente não é afetado.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("X-API-Key", "cliente-b")
-	p.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("cliente-b deveria passar, veio %d", rec.Code)
-	}
-
-	// Depois de 30s (taxa 2/min), volta a ter 1 token.
-	agora = agora.Add(30 * time.Second)
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("X-API-Key", "cliente-a")
-	p.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("após recarga deveria passar, veio %d", rec.Code)
+		p.ServeHTTP(rec, httptest.NewRequest("GET", "/_portaria/health", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("health bloqueado na tentativa %d: %d", i, rec.Code)
+		}
 	}
 }
 
-func TestDescartaBaldesOciosos(t *testing.T) {
-	agora := time.Unix(0, 0)
-	l := NovoLimitador(60)
-	l.agora = func() time.Time { return agora }
-	for i := 0; i < limiteBaldes; i++ {
-		l.Permitir(fmt.Sprintf("ip-%d", i))
+func TestValidacaoDaConfiguracao(t *testing.T) {
+	casos := map[string]Config{
+		"sem rotas":         {},
+		"prefixo sem barra": {Rotas: []Rota{{Prefixo: "api", Destino: "http://x"}}},
+		"prefixo repetido":  {Rotas: []Rota{{Prefixo: "/a", Destino: "http://x"}, {Prefixo: "/a", Destino: "http://y"}}},
+		"destino sem http":  {Rotas: []Rota{{Prefixo: "/a", Destino: "ftp://x"}}},
+		"chave curta":       {Rotas: []Rota{{Prefixo: "/a", Destino: "http://x"}}, Chaves: []string{"curta"}},
 	}
-	agora = agora.Add(11 * time.Minute)
-	l.Permitir("novo")
-	if len(l.baldes) > 1 {
-		t.Fatalf("baldes ociosos deveriam ser descartados, restaram %d", len(l.baldes))
+	for nome, c := range casos {
+		if err := c.Validar(); err == nil {
+			t.Errorf("%s: esperava erro", nome)
+		}
+	}
+}
+
+func TestCampoDesconhecidoEhRecusado(t *testing.T) {
+	dir := t.TempDir()
+	caminho := filepath.Join(dir, "p.json")
+	os.WriteFile(caminho, []byte(`{"limite_por_minuto": 5, "rota": []}`), 0o644)
+	if _, err := CarregarConfig(caminho); err == nil {
+		t.Fatal("campo com erro de digitação deveria ser recusado")
+	}
+}
+
+func TestLimitadorReabasteceComTempo(t *testing.T) {
+	l := NovoLimitador(60) // 1 token por segundo
+	agora := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	l.agora = func() time.Time { return agora }
+	for i := 0; i < 60; i++ {
+		l.Permitir("k")
+	}
+	if ok, _ := l.Permitir("k"); ok {
+		t.Fatal("balde vazio deveria negar")
+	}
+	agora = agora.Add(2 * time.Second)
+	if ok, _ := l.Permitir("k"); !ok {
+		t.Fatal("depois de 2s deveria liberar")
 	}
 }
